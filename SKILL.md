@@ -302,6 +302,31 @@ path and fix every header that points to it, then run the `related` check.
    could not be verified, magic numbers and workarounds whose reason could not be found, and
    stale comments that were removed.
 
+### Tools for a large repo
+
+By hand this is weeks of reading. Three scripts in `scripts/` do the mechanical part and leave
+the reading and the wording to you. Each one's header explains its settings (line width, source
+folders, which paths to skip): set them to the project before the first run.
+
+```bash
+python3 <this skill's folder>/scripts/related_lists.py missing        # files with no header yet
+python3 <this skill's folder>/scripts/related_lists.py apply          # add RELATED FILES lists
+python3 <this skill's folder>/scripts/digest.py count                 # undescribed functions, per folder
+python3 <this skill's folder>/scripts/digest.py show PATH.. > chunk.txt   # their code, to read
+python3 <this skill's folder>/scripts/annotate.py spec.txt            # place the descriptions you wrote
+```
+
+- `related_lists.py` builds each list from facts it can check (imports, importers, tests, the
+  scripts that run a file, the docs that name it) and writes none where it finds none.
+- `digest.py` prints only the functions, classes and types that still lack a description, so
+  you read those and not whole files. A long body is cut short: describe only what the shown
+  code supports, and open the file when that is not enough.
+- `annotate.py` takes a plain-text spec (`## path`, `@ name`, then the sentence) and writes each
+  description in the right form for the language. It compares every file with its original
+  first and refuses a file whose code would differ.
+
+Then run section 7's checks as usual; the scripts do not replace them.
+
 ## Notes for this project
 
 Keep a short section here (or in the project's agent rules file) with what you measured in your

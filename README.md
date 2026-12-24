@@ -72,6 +72,36 @@ how headers go stale after a rename.
 It needs Python 3.10 or later and git; the TypeScript check also needs Node and a
 `node_modules/typescript` somewhere above the file. It only reads; it never edits a file.
 
+## Commenting a whole repo
+
+Three more scripts do the mechanical part of a large pass. They were used to comment a
+1,500-file Python and TypeScript repo, with the checker passing on every file.
+
+| Script | What it does |
+|---|---|
+| `related_lists.py` | Works out each file's `RELATED FILES` list from facts it can check (imports, importers, tests, the scripts that run a file, the docs that name it) and writes it into the existing header. It writes no list where it finds no relationship. |
+| `digest.py` | Prints only the functions, classes and types that still have no description, with their code, so the reader reads those and not whole files. |
+| `annotate.py` | Takes the descriptions written after reading the digest and puts them in place, in the right comment form for the language. It compares each file with its original and refuses any file whose code would differ. |
+
+```bash
+python3 scripts/related_lists.py apply            # add the lists
+python3 scripts/digest.py show src/ > chunk.txt   # what still needs a description
+python3 scripts/annotate.py spec.txt              # place the written descriptions
+python3 scripts/check_comments.py changed         # prove only comments changed
+```
+
+A spec for `annotate.py` is plain text:
+
+```
+## src/ingest/espn.py
+@ fetch_page
+Fetches one page of league data; raises on a non-200 answer.
+```
+
+The settings at the top of each script (line width, source folders, the paths to skip, where
+the web code and the API live) are defaults from the repo they were written for. Set them to
+your project before the first run.
+
 ## Where a "comment" is really behavior
 
 The part of the skill most worth reading even if you never install it

@@ -14,6 +14,8 @@ or merging. Reads git only; never edits a file.
     own `typescript` package) and the output must match.
   * Shell, SQL, YAML, TOML, Makefile, Dockerfile, CSS: every changed line must be a whole-line
     comment or blank. A comment added at the end of a code line is reported for a look by eye.
+In every kind of file, a line holding a linter or type-checker directive (`# noqa`,
+`// eslint-disable`, `// @ts-expect-error`...) must be word for word the same before and after.
 `related` reads each file's RELATED FILES list and names every path that does not exist.
 
 Exit code 1 when anything is reported as changed or missing, else 0.
@@ -39,10 +41,18 @@ LINE_COMMENT = {
 # route's docstring (FastAPI puts it in the OpenAPI schema), a data model's (JSON schema).
 RUNTIME_DOC = re.compile(r"__doc__")
 ROUTE_DECORATOR = re.compile(r"\b(router|app|api)\.(get|post|put|patch|delete|websocket)\b")
+# Comments that tools obey. A parser sees them as plain comments, so the code compares equal
+# even when one was moved, reworded or swallowed by a neighbouring comment and stopped working
+# (`/* eslint-disable */` merged into a header block switched a file's lint back on).
+DIRECTIVE = re.compile(
+    r"eslint-(disable|enable)|@ts-(nocheck|ignore|expect-error|check)|prettier-ignore"
+    r"|istanbul ignore|c8 ignore|@(vitest|jest)-environment|@jsx\w*|noinspection"
+    r"|#\s*noqa|type:\s*ignore|fmt:\s*(skip|off|on)|pragma:|pylint:|shellcheck\s|isort:"
+)
 RELATED_HEADING = re.compile(r"^\W*RELATED FILES\W*$", re.I)
 # "- path: reason", after the comment marker a language puts on each line (" * ", "# ", "-- ")
 RELATED_ENTRY = re.compile(r"^\s*(?:\*|#|--|//)?\s*-\s+`?([\w./@\[\]()+-]+?)`?\s*(:|$)")
-HEADER_LINES = 120  # a header's list is near the top; reading further finds other lists
+HEADER_LINES = 400  # a header's list is near the top; reading further finds other lists
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
@@ -112,12 +122,16 @@ def check_python(old: str, new: str) -> tuple[list[str], list[str]]:
 
 NODE_STRIP = """
 const ts = require(process.argv[1]);
-const [a, b, name] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const pairs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 // react-jsx drops a JSX comment child ({/* note */}) from the output, so adding one is not a change
-const opt = {compilerOptions: {removeComments: true, jsx: ts.JsxEmit.ReactJSX,
-  target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext}, fileName: name};
-const out = (s) => ts.transpileModule(s, opt).outputText;
-process.stdout.write(out(a) === out(b) ? 'same' : 'differs');
+const out = (s, name) => ts.transpileModule(s, {compilerOptions: {removeComments: true,
+  jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext},
+  fileName: name}).outputText;
+const verdict = ([a, b, name]) => {
+  try { return out(a, name) === out(b, name) ? 'same' : 'differs'; }
+  catch (err) { return 'error: ' + String(err).slice(0, 120); }
+};
+process.stdout.write(JSON.stringify(pairs.map(verdict)));
 """
 
 
@@ -129,21 +143,41 @@ def find_typescript(start: Path, root: Path) -> Path | None:
             return candidate
         if folder == root:
             break
-    return None
+    # A folder with no packages of its own (a browser extension next to the web app) is
+    # compiled with whichever typescript the repo does have.
+    return next(iter(sorted(root.glob("*/node_modules/typescript"))), None)
 
 
-def check_script(old: str, new: str, path: Path, root: Path) -> list[str] | None:
-    """Code differences, or None when there is no typescript package to compile with."""
-    package = find_typescript(path.parent, root)
-    if package is None:
-        return None
-    done = subprocess.run(
-        ["node", "-e", NODE_STRIP, str(package)],
-        input=json.dumps([old, new, path.name]), capture_output=True, text=True,
-    )  # fmt: skip
-    if done.returncode != 0:
-        return [f"could not compile: {done.stderr.strip().splitlines()[-1:]}"]
-    return [] if done.stdout == "same" else ["code differs (not only comments)"]
+def check_scripts(pairs: list[tuple[str, str, Path]], root: Path) -> dict[Path, list[str] | None]:
+    """Code differences per file ((old, new, path) in), None where no typescript package was found.
+
+    One node process per typescript package, however many files: starting node per file made a
+    whole-repo check take minutes."""
+    by_package: dict[Path | None, list[tuple[str, str, Path]]] = {}
+    for pair in pairs:
+        by_package.setdefault(find_typescript(pair[2].parent, root), []).append(pair)
+    out: dict[Path, list[str] | None] = {}
+    for package, group in by_package.items():
+        if package is None:
+            out.update({path: None for _, _, path in group})
+            continue
+        done = subprocess.run(
+            ["node", "-e", NODE_STRIP, str(package)],
+            input=json.dumps([[old, new, path.name] for old, new, path in group]),
+            capture_output=True, text=True,
+        )  # fmt: skip
+        if done.returncode != 0:
+            failed = [f"could not compile: {done.stderr.strip().splitlines()[-1:]}"]
+            out.update({path: failed for _, _, path in group})
+            continue
+        for (_, _, path), verdict in zip(group, json.loads(done.stdout), strict=True):
+            if verdict == "same":
+                out[path] = []
+            elif verdict == "differs":
+                out[path] = ["code differs (not only comments)"]
+            else:
+                out[path] = [f"could not compile ({verdict})"]
+    return out
 
 
 # ---------------------------------------------------------------- everything else
@@ -171,6 +205,19 @@ def check_lines(old: str, new: str, marker: str | None) -> list[str]:
     return bad
 
 
+def check_directives(old: str, new: str) -> list[str]:
+    """Names each directive line that is not word for word the same in both versions."""
+    import collections
+
+    def lines(text: str) -> collections.Counter:
+        return collections.Counter(ln.strip() for ln in text.splitlines() if DIRECTIVE.search(ln))
+
+    before, after = lines(old), lines(new)
+    gone = [f"directive line removed or changed: {ln[:80]}" for ln in (before - after)]
+    added = [f"directive line added: {ln[:80]}" for ln in (after - before)]
+    return gone + added
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -180,19 +227,25 @@ def changed(base: str) -> int:
     names = git("diff", "--name-only", base, cwd=root).split()
     names += git("ls-files", "--others", "--exclude-standard", cwd=root).split()
     problems = unchecked = clean = 0
+    versions: dict[str, tuple[str, str]] = {}
     for name in sorted(set(names)):
         path = root / name
         if not path.is_file():
             print(f"REMOVED    {name}")
             problems += 1
             continue
-        old, new = git("show", f"{base}:{name}", cwd=root), path.read_text(errors="replace")
+        versions[name] = (git("show", f"{base}:{name}", cwd=root), path.read_text(errors="replace"))
+    scripts = check_scripts(
+        [(old, new, root / n) for n, (old, new) in versions.items() if Path(n).suffix in TS], root
+    )
+    for name, (old, new) in versions.items():
+        path = root / name
         notes: list[str] | None
         warnings: list[str] = []
         if path.suffix in PY:
             notes, warnings = check_python(old, new)
         elif path.suffix in TS:
-            notes = check_script(old, new, path, root)
+            notes = scripts[path]
         elif kind(path) in LINE_COMMENT:
             notes = check_lines(old, new, LINE_COMMENT[kind(path)])
         else:
@@ -201,6 +254,7 @@ def changed(base: str) -> int:
             print(f"NOT CHECKED {name} (no checker for this kind of file: read its diff)")
             unchecked += 1
             continue
+        notes = notes + check_directives(old, new) if old else notes
         for note in notes:
             print(f"CHANGED    {name}: {note}")
         for note in warnings:
